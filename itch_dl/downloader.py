@@ -5,6 +5,7 @@ import logging
 import urllib.parse
 import zipfile
 import tarfile
+import datetime
 from typing import TypedDict, Any
 
 from bs4 import BeautifulSoup
@@ -14,7 +15,13 @@ from tqdm import tqdm
 from tqdm.contrib.concurrent import thread_map
 
 from .api import ItchApiClient
-from .utils import ItchDownloadError, get_int_after_marker_in_json, should_skip_item_by_glob, should_skip_item_by_regex
+from .utils import (
+    ItchDownloadError,
+    get_int_after_marker_in_json,
+    md5sum,
+    should_skip_item_by_glob,
+    should_skip_item_by_regex,
+)
 from .consts import ITCH_GAME_URL_REGEX
 from .config import Settings
 from .infobox import parse_infobox, InfoboxMetadata
@@ -24,17 +31,26 @@ TARGET_PATHS = {
     "cover": "cover",
     "metadata": "metadata.json",
     "files": "files",
+    "old": "old",
     "screenshots": "screenshots",
     "hh-metadata": "game.json",
 }
 
 
 class DownloadResult:
-    def __init__(self, url: str, success: bool, errors: list[str] | None, external_urls: list[str]) -> None:
+    def __init__(
+        self,
+        url: str,
+        success: bool,
+        errors: list[str] | None,
+        external_urls: list[str],
+        notes: list[str] | None = None,
+    ) -> None:
         self.url = url
         self.success = success
         self.errors = errors or []
         self.external_urls = external_urls or []
+        self.notes = notes or []
 
 
 class GameMetadata(TypedDict, total=False):
@@ -44,6 +60,7 @@ class GameMetadata(TypedDict, total=False):
 
     errors: list[str]
     external_downloads: list[str]
+    uploads: list[dict[str, Any]]
 
     author: str
     author_url: str
@@ -234,6 +251,72 @@ class GameDownloader:
         return self.download_file(f"/uploads/{upload_id}/download", download_path, credentials)
 
     @staticmethod
+    def upload_record(upload: dict[str, Any]) -> dict[str, Any]:
+        """Picks the upload fields worth persisting in metadata.json for later resyncs."""
+        keys = ("id", "filename", "display_name", "type", "traits", "size", "md5_hash", "created_at", "updated_at")
+        return {k: upload.get(k) for k in keys}
+
+    def is_upload_unchanged(self, upload: dict[str, Any], target_path: str, previous: dict[str, Any] | None) -> bool:
+        """Checks whether the file at target_path already matches the given upload."""
+        expected_md5 = upload.get("md5_hash")
+        if expected_md5:
+            if previous and previous.get("md5_hash") == expected_md5:
+                # Note: This file was verified against this exact hash when downloaded.
+                return True
+            return md5sum(target_path) == expected_md5
+
+        # Without a hash from itch.io, fall back to the upload timestamp and size.
+        if previous:
+            return previous.get("updated_at") == upload.get("updated_at") and previous.get("size") == upload.get("size")
+
+        expected_size = upload.get("size")
+        return expected_size is not None and expected_size in (
+            os.path.getsize(target_path),
+            self.get_decompressed_content_size(target_path),
+        )
+
+    def sync_upload(
+        self,
+        upload: dict[str, Any],
+        paths: dict[str, str],
+        credentials: dict,
+        previous: dict[str, Any] | None,
+    ) -> str | None:
+        """Downloads an itch-hosted upload unless an identical copy is already on disk.
+
+        A new download lands in a .part file and is verified against the MD5 hash
+        reported by itch.io before replacing anything. If an older version of the file
+        exists, it is moved into the old/ directory. Returns a note describing an update,
+        or None. Raises ItchDownloadError if the download fails or does not verify."""
+        file_name = upload["filename"]
+        target_path = os.path.join(paths["files"], file_name)
+        exists = os.path.exists(target_path)
+
+        if exists and self.is_upload_unchanged(upload, target_path, previous):
+            logging.info("File '%s' is up to date, skipping", file_name)
+            return None
+
+        part_path = target_path + ".part"
+        self.download_file_by_upload_id(upload["id"], part_path, credentials)
+
+        expected_md5 = upload.get("md5_hash")
+        if expected_md5:
+            actual_md5 = md5sum(part_path)
+            if actual_md5 != expected_md5:
+                os.remove(part_path)
+                raise ItchDownloadError(f"MD5 mismatch for '{file_name}': got {actual_md5}, expected {expected_md5}")
+
+        note = None
+        if exists:
+            os.makedirs(paths["old"], exist_ok=True)
+            old_name = f"{datetime.date.today().isoformat()}-{file_name}"
+            os.replace(target_path, os.path.join(paths["old"], old_name))
+            note = f"Updated '{file_name}' (previous version moved to old/{old_name})"
+
+        os.replace(part_path, target_path)
+        return note
+
+    @staticmethod
     def get_decompressed_content_size(target_path: str | os.PathLike[str]) -> int | None:
         """For some files, Itch API returns the decompressed file size, but serves
         compressed downloads. Try to figure out the decompressed size. It may be
@@ -369,11 +452,20 @@ class GameDownloader:
 
         paths: dict[str, str] = {k: os.path.join(download_path, v) for k, v in TARGET_PATHS.items()}
 
-        if os.path.exists(paths["metadata"]) and skip_downloaded:
-            # As metadata is the final file we write, all the files
-            # should already be downloaded at this point.
-            logging.info("Skipping already-downloaded game for URL: %s", url)
-            return DownloadResult(url, True, ["Game already downloaded."], [])
+        previous_uploads: dict[int, dict[str, Any]] = {}
+        if os.path.exists(paths["metadata"]):
+            if skip_downloaded and not self.settings.resync:
+                # As metadata is the final file we write, all the files
+                # should already be downloaded at this point.
+                logging.info("Skipping already-downloaded game for URL: %s", url)
+                return DownloadResult(url, True, ["Game already downloaded."], [])
+
+            try:
+                with open(paths["metadata"]) as f:
+                    previous_metadata = json.load(f)
+                previous_uploads = {u["id"]: u for u in previous_metadata.get("uploads", []) if "id" in u}
+            except (OSError, ValueError, TypeError, KeyError):
+                logging.warning("Could not read previous metadata for %s, rechecking all files", url)
 
         try:
             logging.info("Downloading %s", url)
@@ -402,6 +494,8 @@ class GameDownloader:
 
         external_urls = []
         errors = []
+        notes = []
+        upload_records = []
 
         try:
             os.makedirs(paths["files"], exist_ok=True)
@@ -445,20 +539,27 @@ class GameDownloader:
                     f"{expected_size} bytes" if expected_size is not None else "unknown size",
                 )
 
-                target_path = None if upload_is_external else os.path.join(paths["files"], file_name)
-
-                try:
-                    target_url = self.download_file_by_upload_id(upload_id, target_path, credentials)
-                except ItchDownloadError as e:
-                    errors.append(f"Download failed for upload {upload}: {e}")
-                    continue
-
                 if upload_is_external:
+                    try:
+                        target_url = self.download_file_by_upload_id(upload_id, None, credentials)
+                    except ItchDownloadError as e:
+                        errors.append(f"Download failed for upload {upload}: {e}")
+                        continue
+
                     logging.debug("Found external download URL for %s: %s", title, target_url)
                     external_urls.append(target_url)
                     continue
 
-                assert target_path is not None  # itch-hosted downloads beyond this point
+                target_path = os.path.join(paths["files"], file_name)
+                try:
+                    note = self.sync_upload(upload, paths, credentials, previous_uploads.get(upload_id))
+                except (ItchDownloadError, OSError) as e:
+                    errors.append(f"Download failed for upload {upload}: {e}")
+                    continue
+
+                if note:
+                    notes.append(note)
+                upload_records.append(self.upload_record(upload))
 
                 try:
                     downloaded_file_stat = os.stat(target_path)
@@ -481,6 +582,12 @@ class GameDownloader:
 
                 if file_name.lower().endswith((".gb", ".gbc", ".gba")):
                     romfile = file_name
+
+            if self.settings.resync and not self.settings.hh_export:
+                offered = {u.get("filename") for u in game_uploads}
+                for file_name in sorted(os.listdir(paths["files"])):
+                    if file_name not in offered and not file_name.endswith(".part"):
+                        notes.append(f"File '{file_name}' is no longer offered by the game (kept)")
 
             if self.settings.hh_export and romfile is None:
                 for filename in os.listdir(paths["files"]):
@@ -510,6 +617,7 @@ class GameDownloader:
 
         metadata["errors"] = errors
         metadata["external_downloads"] = external_urls
+        metadata["uploads"] = upload_records
 
         if len(external_urls) > 0:
             logging.warning("Game %s has external download URLs: %s", title, external_urls)
@@ -522,8 +630,12 @@ class GameDownloader:
                     continue
 
                 file_name = os.path.basename(screenshot)
+                screenshot_path = os.path.join(paths["screenshots"], file_name)
+                if os.path.exists(screenshot_path):
+                    continue
+
                 try:
-                    self.download_file(screenshot, os.path.join(paths["screenshots"], file_name), credentials={})
+                    self.download_file(screenshot, screenshot_path, credentials={})
                 except Exception as e:
                     errors.append(f"Screenshot download failed (this is not fatal): {e}")
 
@@ -583,7 +695,7 @@ class GameDownloader:
             logging.error("Game %s has download errors: %s", title, errors)
 
         logging.info("Finished job %s (%s)", url, title)
-        return DownloadResult(url, len(errors) == 0, errors, external_urls)
+        return DownloadResult(url, len(errors) == 0, errors, external_urls, notes)
 
 
 def drive_downloads(
@@ -604,7 +716,7 @@ def drive_downloads(
 
     print("Download complete!")
     for result in results:
-        if not result.errors and not result.external_urls:
+        if not result.errors and not result.external_urls and not result.notes:
             continue
 
         if result.success:
@@ -614,6 +726,9 @@ def drive_downloads(
 
         for error in result.errors:
             print(f"- {error}")
+
+        for note in result.notes:
+            print(f"- {note}")
 
         for ext_url in result.external_urls:
             print(f"- External download URL (download manually!): {ext_url}")

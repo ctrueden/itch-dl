@@ -27,6 +27,7 @@ class Settings:
     download_to: str | None = None
     mirror_web: bool = False
     urls_only: bool = False
+    resync: bool = False
     parallel: int = 1
 
     filter_files_platform: list | None = None

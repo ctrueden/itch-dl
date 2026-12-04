@@ -1,4 +1,5 @@
 import re
+import hashlib
 import logging
 from fnmatch import fnmatch
 
@@ -7,6 +8,16 @@ from typing import Literal
 
 class ItchDownloadError(Exception):
     pass
+
+
+def md5sum(path: str) -> str:
+    """Returns the hex MD5 digest of a file, as reported by the itch.io API."""
+    digest = hashlib.md5(usedforsecurity=False)
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1048576), b""):
+            digest.update(chunk)
+
+    return digest.hexdigest()
 
 
 def get_int_after_marker_in_json(text: str, marker: str, key: str) -> int | None:

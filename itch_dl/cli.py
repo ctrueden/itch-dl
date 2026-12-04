@@ -59,6 +59,9 @@ def parse_args() -> argparse.Namespace:
                         help="try to fetch assets on game sites")
     parser.add_argument("--urls-only", action="store_true",
                         help="print scraped game URLs without downloading them")
+    parser.add_argument("--resync", action="store_true",
+                        help="recheck already downloaded games and fetch changed files "
+                             "(previous versions are moved to old/)")
     parser.add_argument("--parallel", metavar="parallel", type=int, default=None,
                         help="how many threads to use for downloading games (default: 1)")
 

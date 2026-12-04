@@ -63,6 +63,13 @@ The downloader also grabs the entry page HTML, which usually comes with controls
 default, it does not download images, assets and so on, just the text - use `--mirror-web` to
 try and download these as well. This does not work very well yet, but gets the basics done.
 
+Games that were already downloaded are skipped on later runs. To update an existing archive,
+add `--resync`: every game is checked again, and files whose MD5 hash no longer matches the one
+reported by itch.io are downloaded anew, with the previous version moved to the game's `old/`
+directory. Files the developer has since removed are kept and listed in the final report. All
+downloads are verified against their MD5 hash, and the hashes are recorded in `metadata.json`
+so later resyncs can skip unchanged files without rehashing them.
+
 
 ## Game Jam Entries JSON
 
